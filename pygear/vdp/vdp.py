@@ -451,19 +451,15 @@ class VDP:
     def _end_of_line(self) -> None:
         line = self._line
 
-        # Invalidate SAT cache at the start of each new frame so that any VRAM
-        # writes that occurred during the previous VBlank are picked up.
-        if line == 0:
-            self._sat_cache = None
-
         if line < ACTIVE_LINES:
             if self.regs[1] & 0x40:  # display enable (R1 bit 6)
-                # Parse the SAT once per frame and reuse for all active lines.
-                if self._sat_cache is None:
-                    self._sat_cache = parse_sat(self.vram, self.regs)
+                # Re-read the SAT from VRAM on every scanline so that mid-frame
+                # sprite-Y VRAM writes (double-buffered sprite tables) are
+                # visible immediately, matching hardware behaviour.
+                sat                            = parse_sat(self.vram, self.regs)
                 bg                             = self.render_line(line)
                 sp_cram, sp_has, ov, collision = render_sprite_line(
-                    self.vram, self.regs, line, sat=self._sat_cache)
+                    self.vram, self.regs, line, sat=sat)
                 composed                       = self._compose_line(bg, sp_cram, sp_has)
                 if self.regs[0] & 0x20:  # R0 bit 5: left column blank
                     composed[:8] = 16 + (self.regs[7] & 0x0F)
@@ -482,9 +478,10 @@ class VDP:
                 if (self.regs[0] & 0x10) and self._cpu:
                     self._cpu.request_interrupt()
         else:
-            # VBlank lines: reload counter on last VBlank line only so it is
-            # fresh (= regs[10]) when active display begins the next frame.
-            if line == TOTAL_LINES - 1:
+            # Reload the line-IRQ counter at VBlank entry (line 192) so that
+            # any R10 write in the VBlank handler takes effect immediately for
+            # the upcoming active frame, matching hardware behaviour.
+            if line == ACTIVE_LINES:
                 self._line_irq = self.regs[10]
 
         self._line = (line + 1) % TOTAL_LINES

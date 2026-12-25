@@ -230,11 +230,12 @@ class PSG:
         nf          = self._noise_ctrl & 0x03
         stereo      = self._stereo
 
-        # Precompute per-channel left/right enable masks
-        # Tone ch0=Tone1 (bit1 left, bit5 right), ch1=Tone2 (bit2, bit6),
-        # ch2=Tone3 (bit3, bit7); Noise ch3 (bit0, bit4)
-        left_en  = [bool(stereo & (1 << (ch + 1))) for ch in range(3)]
-        right_en = [bool(stereo & (1 << (ch + 5))) for ch in range(3)]
+        # GG stereo register $06 bit layout:
+        #   bit7=Tone0R  bit6=Tone1R  bit5=Tone2R  bit4=NoiseR
+        #   bit3=Tone0L  bit2=Tone1L  bit1=Tone2L  bit0=NoiseL
+        # ch0=Tone0, ch1=Tone1, ch2=Tone2
+        left_en  = [bool(stereo & (1 << (3 - ch))) for ch in range(3)]
+        right_en = [bool(stereo & (1 << (7 - ch))) for ch in range(3)]
         noise_left_en  = bool(stereo & 0x01)
         noise_right_en = bool(stereo & 0x10)
 
