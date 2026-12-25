@@ -348,11 +348,18 @@ class Z80:
         self._dd = self._fd = False
 
 
-# ---------------------------------------------------------------------------
-# Use the Cython-compiled Z80 when available (significant speedup).
-# The pure-Python class above remains as fallback.
-# ---------------------------------------------------------------------------
+PyZ80 = Z80
+
+# Bump together with CORE_VERSION in z80_cy.pyx whenever that file changes, so
+# a build left over from an older checkout is ignored instead of misbehaving.
+_CORE_VERSION = 2
+
+COMPILED = False
 try:
-    from .z80_cy import CZ80 as Z80  # noqa: F811
+    from . import z80_cy
 except ImportError:
     pass
+else:
+    if getattr(z80_cy, "CORE_VERSION", None) == _CORE_VERSION:
+        Z80 = z80_cy.CZ80  # noqa: F811
+        COMPILED = True

@@ -32,6 +32,8 @@ class Cartridge:
         self.size = len(data)
         self.bank_count = max(1, self.size // (16 * 1024))
 
+        self._bank_pages = {}
+
         self._parse_header()
         self.is_codemasters = self._detect_codemasters()
 
@@ -87,6 +89,24 @@ class Cartridge:
         """Read a byte from the given 16 KB bank at offset (0–0x3FFF)."""
         addr = (bank * 0x4000 + offset) % self.size
         return self._data[addr]
+
+    def bank_pages(self, bank: int) -> list:
+        """The given 16 KB bank as sixteen 1 KB read-only buffers."""
+        pages = self._bank_pages.get(bank)
+        if pages is None:
+            pages = self._bank_pages[bank] = [
+                self._page(bank * 0x4000 + offset)
+                for offset in range(0, 0x4000, 0x400)
+            ]
+        return pages
+
+    def _page(self, addr: int):
+        if not self.size:
+            return bytes([0xFF]) * 0x400
+        addr %= self.size
+        if addr + 0x400 <= self.size:
+            return memoryview(self._data)[addr:addr + 0x400].toreadonly()
+        return bytes(self._data[(addr + i) % self.size] for i in range(0x400))
 
     def read_raw(self, addr: int) -> int:
         """Read a byte from the raw ROM image (physical address)."""

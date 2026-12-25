@@ -974,3 +974,60 @@ class TestMemoryBusCodemasters:
         bus = MemoryBus(cart)
         bus.write(0x8000, 0x82)    # enable SRAM, slot 2 → bank 2 (all 0x02)
         assert bus.read(0xA000) == 0x02   # ROM, not SRAM
+
+
+# ---------------------------------------------------------------------------
+# Page table — must agree with the mappers' own address decoding
+# ---------------------------------------------------------------------------
+
+class TestPageTable:
+    @staticmethod
+    def _bus(tmp_path, size=0x20000, codemasters=False):
+        rom = bytearray((i * 7 + (i >> 8) * 13 + (i >> 14)) & 0xFF for i in range(size))
+        if codemasters:
+            rom[0x7FE6:0x7FE8] = (sum(rom[:0x7FE6]) & 0xFFFF).to_bytes(2, "little")
+        path = tmp_path / "pages.gg"
+        path.write_bytes(rom)
+        cart = Cartridge(str(path))
+        assert cart.is_codemasters == codemasters
+        return MemoryBus(cart)
+
+    @staticmethod
+    def _check(bus):
+        for addr in range(0, 0xC000, 37):
+            decode = bus.mapper.read if addr < 0x8000 else bus.mapper.read_slot2
+            assert bus.read(addr) == decode(addr), hex(addr)
+
+    @pytest.mark.parametrize("size", [0x20000, 0x8000, 0x6000, 0x1000, 0x5F3])
+    def test_rom_sizes(self, tmp_path, size):
+        self._check(self._bus(tmp_path, size))
+
+    @pytest.mark.parametrize("writes", [
+        [(0xFFFD, 5)], [(0xFFFE, 6)], [(0xFFFF, 7)], [(0xFFFF, 0xFF)],
+        [(0xFFFC, 0x08), (0x8123, 0x5A)],
+        [(0xFFFC, 0x0C), (0xBFFF, 0x5A)],
+        [(0xFFFC, 0x08), (0x8123, 0x5A), (0xFFFC, 0x00)],
+    ])
+    def test_sega_banking(self, tmp_path, writes):
+        bus = self._bus(tmp_path)
+        for addr, value in writes:
+            bus.write(addr, value)
+            self._check(bus)
+
+    def test_codemasters_banking(self, tmp_path):
+        bus = self._bus(tmp_path, codemasters=True)
+        for addr, value in [(0, 3), (0x4000, 5), (0x8000, 6), (0x8000, 0x82),
+                            (0x8001, 0x77), (0x8000, 0x02)]:
+            bus.write(addr, value)
+            self._check(bus)
+
+    def test_reset_and_state_restore_remap(self, tmp_path):
+        bus = self._bus(tmp_path)
+        bus.write(0xFFFE, 6)
+        state, mapped = bus.get_state(), bus.read(0x4001)
+        bus.reset()
+        self._check(bus)
+        assert bus.read(0x4001) != mapped
+        bus.set_state(state)
+        self._check(bus)
+        assert bus.read(0x4001) == mapped

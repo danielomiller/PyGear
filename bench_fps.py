@@ -1,97 +1,78 @@
-"""Headless FPS benchmark for PyGear.
+"""Headless benchmark: python bench_fps.py [--profile]
 
-Creates a minimal synthetic ROM (all NOPs + a halt loop so the Z80 stays
-busy), runs the emulator for a fixed number of frames, and reports the
-frame rate and per-subsystem timing.
+Runs a synthetic ROM that keeps the CPU busy copying RAM, with a full
+background, 40 sprites and all four PSG channels sounding.  Real games vary.
 """
-import sys, time
-sys.path.insert(0, '.')
+import cProfile
+import os
+import pstats
+import random
+import sys
+import tempfile
+import time
 
-import numpy as np
-
-# ---------------------------------------------------------------------------
-# Build a minimal ROM: bank 0 filled with NOP (0x00), entry at 0x0000
-# jumps into a halt loop so the CPU is always running.
-# ---------------------------------------------------------------------------
-ROM_SIZE = 0x8000   # 32 KB (one full bank)
-rom = bytearray(ROM_SIZE)
-
-# Z80 halt loop at 0x0000:  HALT  (0x76)  then  JP 0x0000  (0xC3 0x00 0x00)
-rom[0x0000] = 0x76        # HALT — waits for interrupt
-rom[0x0001] = 0xC3        # JP nn
-rom[0x0002] = 0x00
-rom[0x0003] = 0x00
-
-# RST 38h interrupt handler at 0x0038: EI + RETI
-# (VBlank/line IRQs land here on a plain Z80 without a proper vector table)
-rom[0x0038] = 0xFB        # EI
-rom[0x0039] = 0xC9        # RET
-
-# Write the ROM to a temp file
-import tempfile, os
-tf = tempfile.NamedTemporaryFile(suffix='.gg', delete=False)
-tf.write(rom)
-tf.close()
-rom_path = tf.name
-
-# ---------------------------------------------------------------------------
-# Boot the console
-# ---------------------------------------------------------------------------
 from pygear.cartridge import Cartridge
 from pygear.console import GameGearConsole
 
-cart    = Cartridge(rom_path)
-console = GameGearConsole(cart, no_bios=True)
+WARMUP, FRAMES, REPEATS = 20, 100, 3
 
-# Enable VDP display so render_line is exercised
-console.vdp.regs[1] = 0x40   # display enable
-console.vdp.regs[2] = 0x0E   # name table at 0x3800
+ROM = bytearray(0x8000)
+ROM[0x0000:0x0014] = bytes([
+    0x31, 0xF0, 0xDF,        # LD SP,$DFF0
+    0xED, 0x56, 0xFB,        # IM 1 ; EI
+    0x21, 0x00, 0xC0,        # loop: LD HL,$C000
+    0x06, 0x00,              #       LD B,0
+    0x7E, 0x3C, 0x77, 0x23,  # copy: LD A,(HL) ; INC A ; LD (HL),A ; INC HL
+    0x10, 0xFA,              #       DJNZ copy
+    0xC3, 0x06, 0x00,        #       JP loop
+])
+ROM[0x0038:0x003F] = bytes([
+    0xF5, 0xDB, 0xBF, 0xF1,  # PUSH AF ; IN A,($BF) ; POP AF
+    0xFB, 0xED, 0x4D,        # EI ; RETI
+])
 
-# Enable VBlank interrupt so the CPU wakes from HALT each frame
-console.vdp.regs[1] |= 0x20
-console.cpu.IFF1 = True
-console.cpu.IFF2 = True
 
-WARMUP_FRAMES  = 30
-BENCH_FRAMES   = 300
-TOTAL_FRAMES   = WARMUP_FRAMES + BENCH_FRAMES
+def make_console() -> GameGearConsole:
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "bench.gg")
+        with open(path, "wb") as f:
+            f.write(ROM)
+        console = GameGearConsole(Cartridge(path), no_bios=True)
 
-print(f"Warming up ({WARMUP_FRAMES} frames)…", flush=True)
-for _ in range(WARMUP_FRAMES):
-    console.step_frame()
+    vdp, rnd = console.vdp, random.Random(1)
+    vdp.vram[:0x3F00]       = bytes(rnd.randrange(256) for _ in range(0x3F00))
+    vdp.vram[0x3F00:0x3F28] = bytes(rnd.randrange(24, 160) for _ in range(40))
+    vdp.vram[0x3F28]        = 0xD0
+    vdp.vram[0x3F80:0x3FD0] = bytes(rnd.randrange(256) for _ in range(80))
+    vdp.cram[:]             = bytes(rnd.randrange(256) for _ in range(64))
+    for reg, value in ((1, 0x60), (2, 0x0E), (5, 0x7E), (6, 0x00)):
+        vdp.port_write(0xBF, value)
+        vdp.port_write(0xBF, 0x80 | reg)
+    for value in (0x8E, 0x0F, 0x90, 0xA5, 0x12, 0xB2, 0xC3, 0x08, 0xD4, 0xE4, 0xF6):
+        console.psg.write(value)
+    return console
 
-print(f"Benchmarking ({BENCH_FRAMES} frames)…", flush=True)
 
-# --- Per-subsystem timing ---
-import cProfile, pstats, io
+def main() -> None:
+    console = make_console()
+    print(f"CPU core: {type(console.cpu).__module__}")
+    for _ in range(WARMUP):
+        console.step_frame()
 
-pr = cProfile.Profile()
-pr.enable()
+    best = float("inf")
+    for _ in range(REPEATS):
+        start = time.perf_counter()
+        for _ in range(FRAMES):
+            console.step_frame()
+        best = min(best, (time.perf_counter() - start) / FRAMES)
+    print(f"{best * 1000:.2f} ms/frame  ({1 / best:.0f} FPS, emulation only)")
 
-t0 = time.perf_counter()
-for _ in range(BENCH_FRAMES):
-    console.step_frame()
-t1 = time.perf_counter()
+    if "--profile" in sys.argv:
+        with cProfile.Profile() as prof:
+            for _ in range(FRAMES):
+                console.step_frame()
+        pstats.Stats(prof).sort_stats("tottime").print_stats(18)
 
-pr.disable()
 
-elapsed = t1 - t0
-fps     = BENCH_FRAMES / elapsed
-ms_per  = elapsed / BENCH_FRAMES * 1000
-
-print()
-print("=" * 55)
-print(f"  Frames      : {BENCH_FRAMES}")
-print(f"  Elapsed     : {elapsed:.3f} s")
-print(f"  FPS         : {fps:.1f}")
-print(f"  ms / frame  : {ms_per:.2f}")
-print("=" * 55)
-print()
-
-# Top 15 hotspots
-s  = io.StringIO()
-ps = pstats.Stats(pr, stream=s).sort_stats('cumulative')
-ps.print_stats(15)
-print(s.getvalue())
-
-os.unlink(rom_path)
+if __name__ == "__main__":
+    main()

@@ -133,7 +133,16 @@ independent left/right routing for each of the four channels.
 
 ```
 pip install -r requirements.txt
+pip install -e .
 ```
+
+The second command builds the compiled Z80 core, which more than doubles
+emulation speed. It needs a C compiler (Xcode command line tools on macOS,
+Visual Studio Build Tools on Windows, `build-essential` on Debian/Ubuntu).
+Without one, PyGear falls back to the pure-Python core and says so at startup.
+
+The build is specific to one Python version. Run the command again after
+switching Python versions or when an update changes the core.
 
 ---
 
@@ -221,6 +230,7 @@ PyGear/
 │   ├── debugger.py      — interactive Z80 REPL
 │   ├── cpu/
 │   │   ├── z80.py       — registers, interrupts, prefix dispatch
+│   │   ├── z80_cy.pyx   — compiled version of the same core
 │   │   ├── opcodes.py   — main + ED + DD/FD opcode tables
 │   │   ├── opcodes_cb.py— CB-prefix and DDCB/FDCB opcode tables
 │   │   └── disasm.py    — full Z80 disassembler
@@ -249,4 +259,10 @@ PyGear/
 
 ```
 python -m pytest tests/
+```
+
+To measure emulation speed without a display:
+
+```
+python bench_fps.py [--profile]
 ```

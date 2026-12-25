@@ -28,6 +28,8 @@ SRAM; $A000–$BFFF continues to read the banked ROM.  The bank-register
 write to exactly $8000 does not propagate to SRAM offset 0.
 """
 
+# The write_* methods return True when they change which memory is mapped where.
+
 _CART_RAM_SIZE = 0x8000   # 32 KB Sega cartridge RAM
 _CM_SRAM_SIZE  = 0x2000   # 8 KB Codemasters on-chip SRAM
 
@@ -52,10 +54,11 @@ class SegaMapper:
         # battery-backed SRAM survives a console reset.
 
     # ------------------------------------------------------------------
-    def write_rom_area(self, addr: int, value: int):
+    def write_rom_area(self, addr: int, value: int) -> bool:
         """Called for writes to $0000–$7FFF. No-op for the Sega mapper."""
+        return False
 
-    def write_register(self, reg: int, value: int):
+    def write_register(self, reg: int, value: int) -> bool:
         """Called when CPU writes to $FFFC–$FFFF."""
         reg &= 0x03
         if reg == 0:  # $FFFC — mapper control
@@ -68,8 +71,22 @@ class SegaMapper:
             self._slots[1] = value % self.cart.bank_count
         elif reg == 3:  # $FFFF — slot 2
             self._slots[2] = value % self.cart.bank_count
+        return True
 
     # ------------------------------------------------------------------
+    def pages(self) -> list:
+        """Current $0000–$BFFF mapping as 48 1 KB buffers."""
+        bank = self.cart.bank_pages
+        if self._cart_ram_enabled:
+            base  = self._cart_ram_bank * 0x4000
+            view  = memoryview(self._cart_ram).toreadonly()
+            slot2 = [view[base + i:base + i + 0x400] for i in range(0, 0x4000, 0x400)]
+        else:
+            slot2 = bank(self._slots[2])
+        # First 1 KB always from bank 0
+        return (bank(0)[:1] + bank(self._slots[0])[1:]
+                + bank(self._slots[1]) + slot2)
+
     def read(self, addr: int) -> int:
         if addr < 0x0400:
             # First 1 KB always from bank 0
@@ -89,13 +106,14 @@ class SegaMapper:
         bank = self._slots[2]
         return self.cart.read(bank, offset)
 
-    def write_slot2(self, addr: int, value: int):
+    def write_slot2(self, addr: int, value: int) -> bool:
         """Write to slot 2 area (only affects cart RAM if enabled)."""
         if self._cart_ram_enabled and addr >= 0x8000:
             offset = addr & 0x3FFF
             ram_addr = self._cart_ram_bank * 0x4000 + offset
             self._cart_ram[ram_addr % _CART_RAM_SIZE] = value & 0xFF
             self._cart_ram_dirty = True
+        return False
 
     # ------------------------------------------------------------------
     def get_state(self) -> dict:
@@ -164,17 +182,30 @@ class CodemastersMapper:
         # _sram and _sram_dirty preserved — battery-backed SRAM survives reset.
 
     # ------------------------------------------------------------------
-    def write_rom_area(self, addr: int, value: int):
+    def write_rom_area(self, addr: int, value: int) -> bool:
         """Handle bank register writes at $0000 and $4000."""
         if addr == 0x0000:
             self._slots[0] = value % self.cart.bank_count
         elif addr == 0x4000:
             self._slots[1] = value % self.cart.bank_count
+        else:
+            return False
+        return True
 
-    def write_register(self, reg: int, value: int):
+    def write_register(self, reg: int, value: int) -> bool:
         """No mapper control registers in RAM for the Codemasters mapper."""
+        return False
 
     # ------------------------------------------------------------------
+    def pages(self) -> list:
+        """Current $0000–$BFFF mapping as 48 1 KB buffers."""
+        bank  = self.cart.bank_pages
+        slot2 = bank(self._slots[2])
+        if self._sram_enabled:
+            view  = memoryview(self._sram).toreadonly()
+            slot2 = [view[i:i + 0x400] for i in range(0, 0x2000, 0x400)] + slot2[8:]
+        return bank(self._slots[0]) + bank(self._slots[1]) + slot2
+
     def read(self, addr: int) -> int:
         slot   = addr >> 14   # 0 or 1
         offset = addr & 0x3FFF
@@ -186,15 +217,16 @@ class CodemastersMapper:
             return self._sram[addr & 0x1FFF]
         return self.cart.read(self._slots[2], addr & 0x3FFF)
 
-    def write_slot2(self, addr: int, value: int):
+    def write_slot2(self, addr: int, value: int) -> bool:
         if addr == 0x8000:
             # Bank register: bit 7 = SRAM enable, bits 5-0 = ROM bank.
             self._sram_enabled = bool(value & 0x80)
             self._slots[2]     = (value & 0x3F) % self.cart.bank_count
-            return   # bank-register write does not propagate into SRAM[0]
+            return True   # bank-register write does not propagate into SRAM[0]
         if self._sram_enabled and (addr & 0xE000) == 0x8000:
             self._sram[addr & 0x1FFF] = value & 0xFF
             self._sram_dirty = True
+        return False
 
     # ------------------------------------------------------------------
     def get_state(self) -> dict:

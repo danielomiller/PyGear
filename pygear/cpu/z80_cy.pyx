@@ -4,9 +4,15 @@
 
 Replaces pygear/cpu/z80.py on platforms where the extension can be compiled.
 All register arithmetic runs as C ints; flag computation is inline.
-Python-level bus.read/write and ports.read/write calls still cross the GIL
-boundary, but all internal logic is native.
+Memory is accessed directly through the 1 KB buffers in bus.pages when the bus
+provides them; writes outside plain RAM, and all port I/O, call into Python.
 """
+
+from cpython.buffer cimport (PyBUF_SIMPLE, PyBuffer_Release,
+                             PyObject_GetBuffer)
+
+# Must match _CORE_VERSION in z80.py; bump both whenever this file changes.
+CORE_VERSION = 2
 
 # ---------------------------------------------------------------------------
 # Flag bit positions (compile-time constants)
@@ -62,6 +68,10 @@ cdef class CZ80:
     cdef public int cycles
     # External interfaces (Python objects — must be public for test access)
     cdef public object bus, ports
+    # Direct memory access: _page[n] points into _pages[n], which stays alive
+    # as long as _pages does.  _pages is None when the bus has no page table.
+    cdef list _pages
+    cdef unsigned char* _page[64]
 
     def __init__(self, bus, ports):
         self.bus = bus
@@ -85,6 +95,7 @@ cdef class CZ80:
         self._dd = self._fd = 0
         self._idx_addr = 0
         self.cycles = 0
+        self._pages = None
 
     # -------------------------------------------------------------------------
     # 16-bit register-pair properties
@@ -112,9 +123,54 @@ cdef class CZ80:
     # -------------------------------------------------------------------------
     # Memory / fetch helpers
     # -------------------------------------------------------------------------
+    cdef int _sync_pages(self) except -1:
+        """Pick up the current memory mapping if it changed."""
+        cdef Py_buffer buf
+        cdef int i
+        cdef Py_ssize_t size
+        pages = getattr(self.bus, "pages", None)
+        if pages is self._pages:
+            return 0
+        self._pages = None
+        if pages is None:
+            return 0
+        if len(pages) != 64:
+            raise ValueError("bus.pages must have 64 entries")
+        for i in range(64):
+            PyObject_GetBuffer(pages[i], &buf, PyBUF_SIMPLE)
+            self._page[i] = <unsigned char*>buf.buf
+            size = buf.len
+            PyBuffer_Release(&buf)
+            if size < 0x400:
+                raise ValueError("bus.pages entries must be 1 KB")
+        self._pages = pages
+        return 0
+
+    cdef inline int _rd(self, int addr) except? -1:
+        if self._pages is not None:
+            return self._page[(addr >> 10) & 0x3F][addr & 0x3FF]
+        return self.bus.read(addr)
+
+    cdef inline int _wr(self, int addr, int v) except -1:
+        if self._pages is not None:
+            if 0xC000 <= addr < 0xFFFC:
+                self._page[addr >> 10][addr & 0x3FF] = v & 0xFF
+                return 0
+            self.bus.write(addr, v)
+            self._sync_pages()   # may have switched banks
+            return 0
+        self.bus.write(addr, v)
+        return 0
+
+    cdef inline int _out(self, int port, int v) except -1:
+        self.ports.write(port, v)
+        if self._pages is not None:
+            self._sync_pages()   # port $3E unmaps the BIOS
+        return 0
+
     cdef inline int _fetch(self):
         cdef int v
-        v = self.bus.read(self.PC)
+        v = self._rd(self.PC)
         self.PC = (self.PC + 1) & 0xFFFF
         self.R = (self.R + 1) & 0x7F
         return v
@@ -127,24 +183,24 @@ cdef class CZ80:
 
     cpdef int _read16(self, int addr):
         cdef int lo, hi
-        lo = self.bus.read(addr & 0xFFFF)
-        hi = self.bus.read((addr + 1) & 0xFFFF)
+        lo = self._rd(addr & 0xFFFF)
+        hi = self._rd((addr + 1) & 0xFFFF)
         return (hi << 8) | lo
 
     cpdef void _write16(self, int addr, int v):
-        self.bus.write(addr & 0xFFFF, v & 0xFF)
-        self.bus.write((addr + 1) & 0xFFFF, (v >> 8) & 0xFF)
+        self._wr(addr & 0xFFFF, v & 0xFF)
+        self._wr((addr + 1) & 0xFFFF, (v >> 8) & 0xFF)
 
     cdef inline void _push(self, int v):
         self.SP = (self.SP - 1) & 0xFFFF
-        self.bus.write(self.SP, (v >> 8) & 0xFF)
+        self._wr(self.SP, (v >> 8) & 0xFF)
         self.SP = (self.SP - 1) & 0xFFFF
-        self.bus.write(self.SP, v & 0xFF)
+        self._wr(self.SP, v & 0xFF)
 
     cdef inline int _pop(self):
         cdef int lo, hi
-        lo = self.bus.read(self.SP); self.SP = (self.SP + 1) & 0xFFFF
-        hi = self.bus.read(self.SP); self.SP = (self.SP + 1) & 0xFFFF
+        lo = self._rd(self.SP); self.SP = (self.SP + 1) & 0xFFFF
+        hi = self._rd(self.SP); self.SP = (self.SP + 1) & 0xFFFF
         return (hi << 8) | lo
 
     # -------------------------------------------------------------------------
@@ -164,8 +220,8 @@ cdef class CZ80:
             if self._fd: return self.IY & 0xFF
             return self.L
         if idx == 6:
-            if self._dd or self._fd: return self.bus.read(self._idx_addr)
-            return self.bus.read((self.H << 8) | self.L)
+            if self._dd or self._fd: return self._rd(self._idx_addr)
+            return self._rd((self.H << 8) | self.L)
         return self.A
 
     cdef inline void _set_r(self, int idx, int v):
@@ -183,8 +239,8 @@ cdef class CZ80:
             elif self._fd: self.IY = (self.IY & 0xFF00) | v
             else: self.L = v
         elif idx == 6:
-            if self._dd or self._fd: self.bus.write(self._idx_addr, v)
-            else: self.bus.write((self.H << 8) | self.L, v)
+            if self._dd or self._fd: self._wr(self._idx_addr, v)
+            else: self._wr((self.H << 8) | self.L, v)
         else: self.A = v
 
     cdef inline int _get_hl(self):
@@ -419,7 +475,7 @@ cdef class CZ80:
         if idx == 3: return self.E
         if idx == 4: return self.H
         if idx == 5: return self.L
-        if idx == 6: return self.bus.read((self.H << 8) | self.L)
+        if idx == 6: return self._rd((self.H << 8) | self.L)
         return self.A
 
     cdef inline void _cb_set_r(self, int idx, int v):
@@ -430,7 +486,7 @@ cdef class CZ80:
         elif idx == 3: self.E = v
         elif idx == 4: self.H = v
         elif idx == 5: self.L = v
-        elif idx == 6: self.bus.write((self.H << 8) | self.L, v)
+        elif idx == 6: self._wr((self.H << 8) | self.L, v)
         else: self.A = v
 
     # -------------------------------------------------------------------------
@@ -488,9 +544,9 @@ cdef class CZ80:
         r_idx = op & 7
 
         if op < 0x40:
-            v = self.bus.read(self._idx_addr)
+            v = self._rd(self._idx_addr)
             result = self._cb_do_shift(op_idx, v)
-            self.bus.write(self._idx_addr, result)
+            self._wr(self._idx_addr, result)
             if r_idx != 6:
                 if r_idx == 0: self.B = result
                 elif r_idx == 1: self.C = result
@@ -502,7 +558,7 @@ cdef class CZ80:
             return 23
 
         elif op < 0x80:
-            v = self.bus.read(self._idx_addr)
+            v = self._rd(self._idx_addr)
             tested = v & (1 << op_idx)
             f = self.F & C_FLAG
             f |= H_FLAG
@@ -514,8 +570,8 @@ cdef class CZ80:
 
         elif op < 0xC0:
             mask = (~(1 << op_idx)) & 0xFF
-            result = self.bus.read(self._idx_addr) & mask
-            self.bus.write(self._idx_addr, result)
+            result = self._rd(self._idx_addr) & mask
+            self._wr(self._idx_addr, result)
             if r_idx != 6:
                 if r_idx == 0: self.B = result
                 elif r_idx == 1: self.C = result
@@ -528,8 +584,8 @@ cdef class CZ80:
 
         else:
             mask = 1 << op_idx
-            result = self.bus.read(self._idx_addr) | mask
-            self.bus.write(self._idx_addr, result)
+            result = self._rd(self._idx_addr) | mask
+            self._wr(self._idx_addr, result)
             if r_idx != 6:
                 if r_idx == 0: self.B = result
                 elif r_idx == 1: self.C = result
@@ -600,7 +656,7 @@ cdef class CZ80:
             elif op == 0x69: val = self.L
             elif op == 0x71: val = 0
             else:            val = self.A
-            self.ports.write(self.C, val)
+            self._out(self.C, val)
             return 12
 
         # SBC HL, rr
@@ -709,8 +765,8 @@ cdef class CZ80:
         # RRD
         if op == 0x67:
             rr = (self.H << 8) | self.L
-            val = self.bus.read(rr)
-            self.bus.write(rr, ((self.A & 0x0F) << 4) | (val >> 4))
+            val = self._rd(rr)
+            self._wr(rr, ((self.A & 0x0F) << 4) | (val >> 4))
             self.A = (self.A & 0xF0) | (val & 0x0F)
             self.F = self._szp(self.A) | (self.F & C_FLAG)
             return 18
@@ -718,16 +774,16 @@ cdef class CZ80:
         # RLD
         if op == 0x6F:
             rr = (self.H << 8) | self.L
-            val = self.bus.read(rr)
-            self.bus.write(rr, ((val << 4) | (self.A & 0x0F)) & 0xFF)
+            val = self._rd(rr)
+            self._wr(rr, ((val << 4) | (self.A & 0x0F)) & 0xFF)
             self.A = (self.A & 0xF0) | (val >> 4)
             self.F = self._szp(self.A) | (self.F & C_FLAG)
             return 18
 
         # LDI
         if op == 0xA0:
-            val = self.bus.read((self.H << 8) | self.L)
-            self.bus.write((self.D << 8) | self.E, val)
+            val = self._rd((self.H << 8) | self.L)
+            self._wr((self.D << 8) | self.E, val)
             self.HL = ((self.H << 8) | self.L) + 1
             self.DE = ((self.D << 8) | self.E) + 1
             self.BC = ((self.B << 8) | self.C) - 1
@@ -739,7 +795,7 @@ cdef class CZ80:
 
         # CPI
         if op == 0xA1:
-            val = self.bus.read((self.H << 8) | self.L)
+            val = self._rd((self.H << 8) | self.L)
             self._cpi_step(val, True); return 16
 
         # INI
@@ -752,8 +808,8 @@ cdef class CZ80:
 
         # LDD
         if op == 0xA8:
-            val = self.bus.read((self.H << 8) | self.L)
-            self.bus.write((self.D << 8) | self.E, val)
+            val = self._rd((self.H << 8) | self.L)
+            self._wr((self.D << 8) | self.E, val)
             self.HL = ((self.H << 8) | self.L) - 1
             self.DE = ((self.D << 8) | self.E) - 1
             self.BC = ((self.B << 8) | self.C) - 1
@@ -765,7 +821,7 @@ cdef class CZ80:
 
         # CPD
         if op == 0xA9:
-            val = self.bus.read((self.H << 8) | self.L)
+            val = self._rd((self.H << 8) | self.L)
             self._cpi_step(val, False); return 16
 
         # IND
@@ -778,8 +834,8 @@ cdef class CZ80:
 
         # LDIR
         if op == 0xB0:
-            val = self.bus.read((self.H << 8) | self.L)
-            self.bus.write((self.D << 8) | self.E, val)
+            val = self._rd((self.H << 8) | self.L)
+            self._wr((self.D << 8) | self.E, val)
             self.HL = ((self.H << 8) | self.L) + 1
             self.DE = ((self.D << 8) | self.E) + 1
             self.BC = ((self.B << 8) | self.C) - 1
@@ -795,7 +851,7 @@ cdef class CZ80:
 
         # CPIR
         if op == 0xB1:
-            val = self.bus.read((self.H << 8) | self.L)
+            val = self._rd((self.H << 8) | self.L)
             self._cpi_step(val, True)
             if ((self.B << 8) | self.C) == 0 or (self.F & Z_FLAG): return 16
             self.PC = (self.PC - 2) & 0xFFFF; return 21
@@ -814,8 +870,8 @@ cdef class CZ80:
 
         # LDDR
         if op == 0xB8:
-            val = self.bus.read((self.H << 8) | self.L)
-            self.bus.write((self.D << 8) | self.E, val)
+            val = self._rd((self.H << 8) | self.L)
+            self._wr((self.D << 8) | self.E, val)
             self.HL = ((self.H << 8) | self.L) - 1
             self.DE = ((self.D << 8) | self.E) - 1
             self.BC = ((self.B << 8) | self.C) - 1
@@ -831,7 +887,7 @@ cdef class CZ80:
 
         # CPDR
         if op == 0xB9:
-            val = self.bus.read((self.H << 8) | self.L)
+            val = self._rd((self.H << 8) | self.L)
             self._cpi_step(val, False)
             if ((self.B << 8) | self.C) == 0 or (self.F & Z_FLAG): return 16
             self.PC = (self.PC - 2) & 0xFFFF; return 21
@@ -872,7 +928,7 @@ cdef class CZ80:
     cdef inline void _ini_step(self, bint inc):
         cdef int val, c_adj, t, f
         val = self.ports.read(self.C)
-        self.bus.write((self.H << 8) | self.L, val)
+        self._wr((self.H << 8) | self.L, val)
         if inc: self.HL = ((self.H << 8) | self.L) + 1
         else:   self.HL = ((self.H << 8) | self.L) - 1
         self.B = (self.B - 1) & 0xFF
@@ -888,8 +944,8 @@ cdef class CZ80:
     cdef inline void _outi_step(self, bint inc):
         cdef int val, t, f
         self.B = (self.B - 1) & 0xFF
-        val = self.bus.read((self.H << 8) | self.L)
-        self.ports.write(self.C, val)
+        val = self._rd((self.H << 8) | self.L)
+        self._out(self.C, val)
         if inc: self.HL = ((self.H << 8) | self.L) + 1
         else:   self.HL = ((self.H << 8) | self.L) - 1
         t = val + self.L
@@ -914,7 +970,7 @@ cdef class CZ80:
             if op == 0x00: return 4   # NOP
             elif op == 0x01:
                 v = self._fetch16(); self.B = (v >> 8) & 0xFF; self.C = v & 0xFF; return 10
-            elif op == 0x02: self.bus.write((self.B << 8) | self.C, self.A); return 7
+            elif op == 0x02: self._wr((self.B << 8) | self.C, self.A); return 7
             elif op == 0x03:
                 v = ((self.B << 8) | self.C) + 1
                 self.B = (v >> 8) & 0xFF; self.C = v & 0xFF; return 6
@@ -931,7 +987,7 @@ cdef class CZ80:
                 self.F, self.F_ = self.F_, self.F
                 return 4
             elif op == 0x09: self._set_hl(self._do_add16(self._get_hl(), (self.B << 8) | self.C)); return 11
-            elif op == 0x0A: self.A = self.bus.read((self.B << 8) | self.C); return 7
+            elif op == 0x0A: self.A = self._rd((self.B << 8) | self.C); return 7
             elif op == 0x0B:
                 v = ((self.B << 8) | self.C) - 1
                 self.B = (v >> 8) & 0xFF; self.C = v & 0xFF; return 6
@@ -952,7 +1008,7 @@ cdef class CZ80:
                 return 8
             elif op == 0x11:
                 v = self._fetch16(); self.D = (v >> 8) & 0xFF; self.E = v & 0xFF; return 10
-            elif op == 0x12: self.bus.write((self.D << 8) | self.E, self.A); return 7
+            elif op == 0x12: self._wr((self.D << 8) | self.E, self.A); return 7
             elif op == 0x13:
                 v = ((self.D << 8) | self.E) + 1
                 self.D = (v >> 8) & 0xFF; self.E = v & 0xFF; return 6
@@ -970,7 +1026,7 @@ cdef class CZ80:
                 if offs >= 128: offs -= 256
                 self.PC = (self.PC + offs) & 0xFFFF; return 12
             elif op == 0x19: self._set_hl(self._do_add16(self._get_hl(), (self.D << 8) | self.E)); return 11
-            elif op == 0x1A: self.A = self.bus.read((self.D << 8) | self.E); return 7
+            elif op == 0x1A: self.A = self._rd((self.D << 8) | self.E); return 7
             elif op == 0x1B:
                 v = ((self.D << 8) | self.E) - 1
                 self.D = (v >> 8) & 0xFF; self.E = v & 0xFF; return 6
@@ -1046,28 +1102,28 @@ cdef class CZ80:
                     self.PC = (self.PC + offs) & 0xFFFF; return 12
                 return 7
             elif op == 0x31: self.SP = self._fetch16(); return 10
-            elif op == 0x32: self.bus.write(self._fetch16(), self.A); return 13
+            elif op == 0x32: self._wr(self._fetch16(), self.A); return 13
             elif op == 0x33: self.SP = (self.SP + 1) & 0xFFFF; return 6
             elif op == 0x34:  # INC (HL) / INC (IX+d)
                 if self._dd or self._fd:
                     addr = self._idx_addr
-                    self.bus.write(addr, self._do_inc8(self.bus.read(addr)))
+                    self._wr(addr, self._do_inc8(self._rd(addr)))
                     return 19
                 addr = (self.H << 8) | self.L
-                self.bus.write(addr, self._do_inc8(self.bus.read(addr)))
+                self._wr(addr, self._do_inc8(self._rd(addr)))
                 return 11
             elif op == 0x35:  # DEC (HL) / DEC (IX+d)
                 if self._dd or self._fd:
                     addr = self._idx_addr
-                    self.bus.write(addr, self._do_dec8(self.bus.read(addr)))
+                    self._wr(addr, self._do_dec8(self._rd(addr)))
                     return 19
                 addr = (self.H << 8) | self.L
-                self.bus.write(addr, self._do_dec8(self.bus.read(addr)))
+                self._wr(addr, self._do_dec8(self._rd(addr)))
                 return 11
             elif op == 0x36:  # LD (HL),n / LD (IX+d),n
                 if self._dd or self._fd:
-                    self.bus.write(self._idx_addr, self._fetch()); return 15
-                self.bus.write((self.H << 8) | self.L, self._fetch()); return 10
+                    self._wr(self._idx_addr, self._fetch()); return 15
+                self._wr((self.H << 8) | self.L, self._fetch()); return 10
             elif op == 0x37:  # SCF
                 self.F = ((self.F & (S_FLAG | Z_FLAG | PV_FLAG))
                           | C_FLAG | (self.A & (Y_FLAG | X_FLAG)))
@@ -1079,7 +1135,7 @@ cdef class CZ80:
                     self.PC = (self.PC + offs) & 0xFFFF; return 12
                 return 7
             elif op == 0x39: self._set_hl(self._do_add16(self._get_hl(), self.SP)); return 11
-            elif op == 0x3A: self.A = self.bus.read(self._fetch16()); return 13
+            elif op == 0x3A: self.A = self._rd(self._fetch16()); return 13
             elif op == 0x3B: self.SP = (self.SP - 1) & 0xFFFF; return 6
             elif op == 0x3C: self.A = self._do_inc8(self.A); return 4
             elif op == 0x3D: self.A = self._do_dec8(self.A); return 4
@@ -1105,7 +1161,7 @@ cdef class CZ80:
             # DD/FD + (HL) memory access: H/L on the register side stay as H/L
             if (self._dd or self._fd) and (dst == 6 or src == 6):
                 if src == 6:
-                    v = self.bus.read(self._idx_addr)
+                    v = self._rd(self._idx_addr)
                     if dst == 4: self.H = v
                     elif dst == 5: self.L = v
                     else: self._set_r(dst, v)
@@ -1113,7 +1169,7 @@ cdef class CZ80:
                     if src == 4: v = self.H
                     elif src == 5: v = self.L
                     else: v = self._get_r(src)
-                    self.bus.write(self._idx_addr, v)
+                    self._wr(self._idx_addr, v)
                 return 15   # 15 + 4 prefix = 19 total
             self._set_r(dst, self._get_r(src))
             if dst == 6 or src == 6: return 7
@@ -1187,7 +1243,7 @@ cdef class CZ80:
                 nn = self._fetch16()
                 if not (self.F & C_FLAG): self.PC = nn
                 return 10
-            elif op == 0xD3: self.ports.write(self._fetch(), self.A); return 11
+            elif op == 0xD3: self._out(self._fetch(), self.A); return 11
             elif op == 0xD4:  # CALL NC
                 nn = self._fetch16()
                 if not (self.F & C_FLAG): self._push(self.PC); self.PC = nn; return 17
@@ -1304,6 +1360,7 @@ cdef class CZ80:
     def step(self) -> int:
         """Execute one instruction; return T-states consumed."""
         cdef int c
+        self._sync_pages()
         c = self._step()
         return c
 
@@ -1379,6 +1436,7 @@ cdef class CZ80:
         """Run until at least *target* T-states have been consumed.
         Returns actual cycles executed this call."""
         cdef int spent = 0
+        self._sync_pages()
         while spent < target:
             spent += self._step()
         return spent

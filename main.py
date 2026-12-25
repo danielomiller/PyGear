@@ -15,6 +15,7 @@ import pygame
 
 from pygear.cartridge import Cartridge
 from pygear.console import GameGearConsole
+from pygear.cpu.z80 import COMPILED
 from pygear.io.joypad import UP, DOWN, LEFT, RIGHT, BUTTON1, BUTTON2, START
 from pygear.vdp.vdp import SCREEN_W, SCREEN_H
 
@@ -99,6 +100,11 @@ def main() -> None:
         print(f"ROM not found: {args.rom}", file=sys.stderr)
         pygame.quit()
         sys.exit(1)
+
+    if not COMPILED:
+        print("Note: using the slower pure-Python CPU core. "
+              "Run 'pip install -e .' to build the compiled one.",
+              file=sys.stderr)
 
     console   = GameGearConsole(cart, bios_path=args.bios, no_bios=args.no_bios)
     audio_ch  = pygame.mixer.Channel(0)

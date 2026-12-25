@@ -38,6 +38,21 @@ class MemoryBus:
         self._bios: bytes | None = None   # raw BIOS ROM bytes (immutable after load)
         self._bios_active = False          # True while BIOS overlays $0000–$03FF
 
+        ram = memoryview(self.ram._mem)
+        self._ram_pages = [ram[i:i + 0x400] for i in range(0, 0x2000, 0x400)] * 2
+        self._remap()
+
+    def _remap(self) -> None:
+        """Rebuild self.pages: the full address space as 64 1 KB buffers.
+
+        Always assigns a new list; the compiled CPU core reads through these
+        buffers directly and uses the list's identity to notice a change.
+        """
+        pages = self.mapper.pages() + self._ram_pages
+        if self._bios_active:
+            pages[0] = self._bios
+        self.pages = pages
+
     # ------------------------------------------------------------------
     def reset(self):
         self.ram.reset()
@@ -45,11 +60,13 @@ class MemoryBus:
         # Re-enable BIOS overlay on hard reset (power-cycle semantics).
         if self._bios is not None:
             self._bios_active = True
+        self._remap()
 
     def load_bios(self, data: bytes) -> None:
         """Install a BIOS ROM image.  Activates the overlay immediately."""
-        self._bios = bytes(data[:_BIOS_SIZE])
+        self._bios = bytes(data[:_BIOS_SIZE]).ljust(_BIOS_SIZE, b'\xff')
         self._bios_active = True
+        self._remap()
 
     def set_mem_ctrl(self, value: int) -> None:
         """Handle a write to port $3E (memory control register).
@@ -57,8 +74,9 @@ class MemoryBus:
         Bit 4 (0x10) = 1 disables the BIOS ROM overlay, exposing the
         cartridge's bank-0 first 1 KB at $0000–$03FF instead.
         """
-        if value & 0x10:
+        if value & 0x10 and self._bios_active:
             self._bios_active = False
+            self._remap()
 
     def load_sav(self, path: str) -> bool:
         return self.mapper.load_sav(path)
@@ -78,23 +96,11 @@ class MemoryBus:
         self.mapper.set_state(s['mapper'])
         # Only restore bios_active if a BIOS is loaded; fall back to False.
         self._bios_active = s.get('bios_active', False) and self._bios is not None
+        self._remap()
 
     # ------------------------------------------------------------------
     def read(self, addr: int) -> int:
-        addr &= 0xFFFF
-
-        # BIOS ROM overlay: $0000–$03FF
-        if self._bios_active and addr < _BIOS_SIZE:
-            return self._bios[addr]
-
-        if addr < 0x8000:
-            return self.mapper.read(addr)
-
-        if addr < 0xC000:
-            return self.mapper.read_slot2(addr)
-
-        # RAM region ($C000–$FFFF)
-        return self.ram.read(addr & 0x1FFF)
+        return self.pages[(addr >> 10) & 0x3F][addr & 0x3FF]
 
     # ------------------------------------------------------------------
     def write(self, addr: int, value: int):
@@ -103,17 +109,19 @@ class MemoryBus:
 
         if addr < 0x8000:
             # Codemasters bank registers live here; Sega mapper ignores these writes.
-            self.mapper.write_rom_area(addr, value)
+            if self.mapper.write_rom_area(addr, value):
+                self._remap()
             return
 
         if addr < 0xC000:
             # Slot 2: Codemasters bank register at $8000; Sega cart RAM writes.
-            self.mapper.write_slot2(addr, value)
+            if self.mapper.write_slot2(addr, value):
+                self._remap()
             return
 
         # RAM mirror ($C000–$FFFF)
         self.ram.write(addr & 0x1FFF, value)
 
         # Mapper control registers live in the top of RAM (Sega mapper only).
-        if addr >= 0xFFFC:
-            self.mapper.write_register(addr & 0x03, value)
+        if addr >= 0xFFFC and self.mapper.write_register(addr & 0x03, value):
+            self._remap()

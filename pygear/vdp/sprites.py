@@ -43,8 +43,14 @@ import numpy as np
 
 SPRITE_LIMIT = 8
 
-# Pre-computed bit-shift positions for vectorised bitplane extraction
-_SHIFTS = np.array([7, 6, 5, 4, 3, 2, 1, 0], dtype=np.uint8)
+# A scanline is handled as 256-bit integers, one per bitplane plus one for
+# occupancy, with screen x=0 in the most significant bit.
+LINE_BYTES = 32
+_LINE_MASK = (1 << 256) - 1
+
+# Each byte with every bit doubled, for zoomed sprites
+_DOUBLED = [sum(3 << (2 * bit) for bit in range(8) if byte >> bit & 1)
+            for byte in range(256)]
 
 
 def sat_base(regs: bytearray) -> int:
@@ -114,35 +120,21 @@ def sprites_on_line(vram: bytearray, regs: bytearray, line: int,
     return visible, overflow
 
 
-def render_sprite_line(vram: bytearray, regs: bytearray, line: int,
-                       sat: list | None = None,
-                       out_cram: np.ndarray | None = None,
-                       out_has: np.ndarray | None = None,
-                       vram_np: np.ndarray | None = None) -> tuple:
-    """Render all sprites visible on *line*.
+def sprite_planes(vram: bytearray, regs: bytearray, line: int,
+                  sat: list | None = None) -> tuple:
+    """Rasterise all sprites visible on *line* into bitplanes.
 
-    Returns (sp_cram, sp_has, overflow, collision).
+    Returns (planes, overflow, collision).
 
-    sp_cram
-      numpy uint8 array of length 256.  Each element is the CRAM index
-      (16–31, palette 1) for that screen X position, or 0 if no sprite.
-      If *out_cram* is provided the result is written into it in-place and
-      the same array is returned (avoids a 256-byte allocation per scanline).
-
-    sp_has
-      numpy bool_ array of length 256.  True where a non-transparent
-      sprite pixel exists.  Same in-place semantics as *out_cram*.
+    planes
+      (p0, p1, p2, p3, occupied) as 256-bit integers, or None when no opaque
+      sprite pixel is on screen.  decode_planes() turns them into pixels.
 
     overflow
       True when more than 8 sprites were visible on this line.
 
     collision
       True when two non-transparent sprite pixels share the same screen X.
-
-    vram_np
-      Optional numpy uint8 view of vram (from np.frombuffer).  Used for
-      zero-copy tile-row reads; falls back to byte-by-byte reads if absent
-      or if the address would wrap the 16 KB VRAM boundary.
 
     Tile row selection (tall + zoom)
       actual_row = dy >> 1  if zoom else dy          (range 0–7 or 0–15)
@@ -152,81 +144,83 @@ def render_sprite_line(vram: bytearray, regs: bytearray, line: int,
     Zoom X
       Each of the 8 tile pixel columns occupies 2 consecutive screen columns.
     """
-    tall      = bool(regs[1] & 0x02)
-    zoom      = bool(regs[1] & 0x01)
-    tile_base = (regs[6] & 0x04) << 11
-    ec_shift  = -8 if (regs[0] & 0x08) else 0
-
     visible, overflow = sprites_on_line(vram, regs, line, sat=sat)
+    if not visible:
+        return None, overflow, False
 
-    if out_cram is not None:
-        sp_cram = out_cram
-        sp_cram[:] = 0
-    else:
-        sp_cram = np.zeros(256, dtype=np.uint8)
+    tall      = regs[1] & 0x02
+    zoom      = regs[1] & 0x01
+    tile_base = (regs[6] & 0x04) << 11
+    # Left shift that puts a sprite's leftmost pixel at screen x = 0
+    align     = (240 if zoom else 248) + (8 if regs[0] & 0x08 else 0)
 
-    if out_has is not None:
-        sp_has = out_has
-        sp_has[:] = False
-    else:
-        sp_has = np.zeros(256, dtype=np.bool_)
-
+    p0 = p1 = p2 = p3 = occupied = 0
     collision = False
 
     for x, tile_num, dy in visible:
-        # Which row within the tile(s) are we on?
-        actual_row = dy >> 1 if zoom else dy
-        if tall and actual_row >= 8:
-            tile_num = tile_num | 1       # lower tile of the pair
-            tile_row = actual_row - 8
+        row = dy >> 1 if zoom else dy
+        if tall and row >= 8:
+            tile_num |= 1                 # lower tile of the pair
+            row -= 8
+
+        # Tile rows are 4-byte aligned, so these reads never wrap
+        addr = (tile_base + tile_num * 32 + row * 4) & 0x3FFF
+        b0, b1, b2, b3 = vram[addr:addr + 4]
+        opaque = b0 | b1 | b2 | b3
+        if not opaque:
+            continue
+        if zoom:
+            b0, b1, b2, b3 = _DOUBLED[b0], _DOUBLED[b1], _DOUBLED[b2], _DOUBLED[b3]
+            opaque = _DOUBLED[opaque]
+
+        shift = align - x
+        if shift >= 0:
+            mask = (opaque << shift) & _LINE_MASK
         else:
-            tile_row = actual_row
-
-        # Read the four bitplane bytes for this tile row.
-        # Use the zero-copy vram_np view when the 4 bytes don't wrap 16 KB.
-        addr = (tile_base + tile_num * 32 + tile_row * 4) & 0x3FFF
-        if vram_np is not None and addr + 4 <= 0x4000:
-            raw = vram_np[addr:addr + 4]   # (4,) view — no allocation
+            mask = opaque >> -shift
+        if mask & occupied:
+            collision = True
+            mask &= ~occupied             # first sprite wins
+        if not mask:
+            continue
+        occupied |= mask
+        if shift >= 0:
+            p0 |= (b0 << shift) & mask
+            p1 |= (b1 << shift) & mask
+            p2 |= (b2 << shift) & mask
+            p3 |= (b3 << shift) & mask
         else:
-            raw = np.array([vram[addr],
-                            vram[(addr + 1) & 0x3FFF],
-                            vram[(addr + 2) & 0x3FFF],
-                            vram[(addr + 3) & 0x3FFF]], dtype=np.uint8)
+            p0 |= (b0 >> -shift) & mask
+            p1 |= (b1 >> -shift) & mask
+            p2 |= (b2 >> -shift) & mask
+            p3 |= (b3 >> -shift) & mask
 
-        # Extract all 8 pixel colour indices at once using numpy
-        color_idx = (
-            ((raw[0] >> _SHIFTS) & 1)
-            | (((raw[1] >> _SHIFTS) & 1) << 1)
-            | (((raw[2] >> _SHIFTS) & 1) << 2)
-            | (((raw[3] >> _SHIFTS) & 1) << 3)
-        ).astype(np.uint8)                                  # (8,)
+    planes = (p0, p1, p2, p3, occupied) if occupied else None
+    return planes, overflow, collision
 
-        if not zoom:
-            sx = x + ec_shift + np.arange(8, dtype=np.int32)   # (8,)
-            plot = (color_idx != 0) & (sx >= 0) & (sx <= 255)
-            sx_p = sx[plot]
-            already = sp_has[sx_p]
-            if already.any():
-                collision = True
-            # Only draw pixels not yet occupied (first sprite wins)
-            free = ~already
-            free_px = sx_p[free]
-            sp_cram[free_px] = color_idx[plot][free] + 16
-            sp_has[free_px]  = True
-        else:
-            # Zoom: each of the 8 source pixels covers 2 screen columns
-            for col in range(8):
-                if color_idx[col] == 0:
-                    continue
-                cram_idx = int(color_idx[col]) + 16
-                sx0 = x + ec_shift + col * 2
-                for sx in range(sx0, sx0 + 2):
-                    if sx < 0 or sx > 255:
-                        continue
-                    if sp_has[sx]:
-                        collision = True
-                    else:
-                        sp_cram[sx] = cram_idx
-                        sp_has[sx]  = True
 
-    return sp_cram, sp_has, overflow, collision
+def decode_planes(lines: list) -> tuple:
+    """Convert sprite_planes() results for several lines into pixel arrays.
+
+    Returns (sp_cram, sp_has), each shaped (len(lines), 256): the CRAM index
+    (16–31, or 0 where there is no sprite) and whether a sprite pixel exists.
+    """
+    empty = bytes(LINE_BYTES * 5)
+    packed = b"".join([
+        empty if planes is None
+        else b"".join([p.to_bytes(LINE_BYTES, "big") for p in planes])
+        for planes in lines
+    ])
+    bits = np.unpackbits(np.frombuffer(packed, dtype=np.uint8)
+                         .reshape(len(lines), 5, LINE_BYTES), axis=2)
+    sp_cram = (bits[:, 0] | bits[:, 1] << 1 | bits[:, 2] << 2
+               | bits[:, 3] << 3 | bits[:, 4] << 4)
+    return sp_cram, bits[:, 4].astype(np.bool_)
+
+
+def render_sprite_line(vram: bytearray, regs: bytearray, line: int,
+                       sat: list | None = None) -> tuple:
+    """Render one line; returns (sp_cram, sp_has, overflow, collision)."""
+    planes, overflow, collision = sprite_planes(vram, regs, line, sat=sat)
+    sp_cram, sp_has = decode_planes([planes])
+    return sp_cram[0], sp_has[0], overflow, collision

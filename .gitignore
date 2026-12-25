@@ -8,3 +8,7 @@ build/
 *.sms
 *.rom
 .claude/
+
+# Compiled Z80 core (build output)
+pygear/cpu/z80_cy.c
+*.so

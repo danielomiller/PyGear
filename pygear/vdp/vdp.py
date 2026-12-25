@@ -35,7 +35,7 @@ Active display: lines 0–191.  VBlank: lines 192–261.
 
 import numpy as np
 
-from .sprites import parse_sat, render_sprite_line
+from .sprites import decode_planes, parse_sat, sprite_planes
 
 VRAM_SIZE = 0x4000   # 16 KB
 
@@ -119,8 +119,7 @@ class VDP:
         # Active lines are composited in batches.  Sprites and registers are
         # captured per scanline; lines [_pending_start, _pending_end) are drawn
         # at VBlank, or earlier if VRAM is about to change under them.
-        self._sp_cram_buf   = np.zeros((ACTIVE_LINES, 256), dtype=np.uint8)
-        self._sp_has_buf    = np.zeros((ACTIVE_LINES, 256), dtype=np.bool_)
+        self._sprites       = [None] * ACTIVE_LINES   # sprite_planes() results
         self._line_regs     = np.zeros((ACTIVE_LINES, NUM_REGS), dtype=np.uint8)
         self._composed      = np.zeros((ACTIVE_LINES, 256), dtype=np.uint8)
         self._line_valid    = np.zeros(ACTIVE_LINES, dtype=np.bool_)
@@ -572,14 +571,12 @@ class VDP:
                 # the cache is dropped in _data_write / _control_write.
                 if self._sat_cache is None:
                     self._sat_cache = parse_sat(self.vram, self.regs)
-                _, _, ov, collision = render_sprite_line(
-                    self.vram, self.regs, line,
-                    sat=self._sat_cache,
-                    out_cram=self._sp_cram_buf[line],
-                    out_has=self._sp_has_buf[line],
-                    vram_np=self._vram_np)
+                self._sprites[line], ov, collision = sprite_planes(
+                    self.vram, self.regs, line, sat=self._sat_cache)
                 if ov:        self.status |= 0x40   # sprite overflow
                 if collision: self.status |= 0x20   # sprite collision
+            else:
+                self._sprites[line] = None
             # Line interrupt counter (R0 bit 4 enables, R10 is reload value).
             # Decrement first, fire when it goes negative, then reload.
             self._line_irq -= 1
@@ -612,12 +609,13 @@ class VDP:
         regs     = self._line_regs[start:end]
         backdrop = 16 + (regs[:, 7] & 0x0F)
 
-        # Sprite wins when present and BG is not opaque-priority
-        use_sprite = (
-            self._sp_has_buf[start:end]
-            & (~bg_pri | ((bg_cram & 0x0F) == 0))
-        )
-        composed = np.where(use_sprite, self._sp_cram_buf[start:end], bg_cram)
+        sprites  = self._sprites[start:end]
+        composed = bg_cram
+        if any(sprites):
+            # Sprite wins when present and BG is not opaque-priority
+            sp_cram, sp_has = decode_planes(sprites)
+            use_sprite = sp_has & (~bg_pri | ((bg_cram & 0x0F) == 0))
+            composed   = np.where(use_sprite, sp_cram, bg_cram)
 
         # R0 bit 5 blanks the left 8 pixels; R1 bit 6 clear blanks the line
         blank_left = (regs[:, 0] & 0x20) != 0
