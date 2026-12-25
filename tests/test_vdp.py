@@ -1311,8 +1311,10 @@ class TestVDPTiming:
     # -----------------------------------------------------------------------
 
     def test_line_buffer_none_before_any_step(self):
+        # With the batched renderer, the "unrendered" sentinel is _disp_enabled
+        # being False (no scanline has been stepped), not None in _line_buffer.
         vdp = make_timing_vdp()
-        assert vdp._line_buffer[0] is None
+        assert not vdp._disp_enabled[0]
 
     def test_line_buffer_filled_after_line_0(self):
         vdp = make_timing_vdp()
@@ -1597,10 +1599,12 @@ class TestVDPTiming:
         assert not vdp.frame_ready
 
     def test_reset_mid_frame_clears_line_buffer(self):
+        import numpy as np
         vdp = make_timing_vdp()
         step_lines(vdp, 10)
         vdp.reset()
-        assert all(vdp._line_buffer[i] is None for i in range(ACTIVE_LINES))
+        # Batched renderer: reset clears _disp_enabled; no line is "rendered"
+        assert not np.any(vdp._disp_enabled)
 
     def test_reset_clears_vblank_status_flag(self):
         vdp = make_timing_vdp()

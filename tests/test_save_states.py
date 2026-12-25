@@ -163,12 +163,15 @@ class TestVDPState:
         vdp.regs[1] = 0x40; vdp.regs[2] = 0xFF
         for _ in range(ACTIVE_LINES):
             vdp.step(CYCLES_PER_LINE)
-        assert vdp._line_buffer[0] is not None
+        # With the batched renderer, per-scanline state is kept in
+        # _sp_cram_buf/_sp_has_buf/_disp_enabled instead of _line_buffer.
+        assert vdp._disp_enabled[0], "display should be enabled on line 0"
         state = vdp.get_state()
         vdp2 = VDP(); vdp2.reset()
         vdp2.set_state(state)
-        assert vdp2._line_buffer[0] is not None
-        assert (vdp2._line_buffer[0] == vdp._line_buffer[0]).all()
+        assert vdp2._disp_enabled[0], "display enable flag must survive round-trip"
+        assert (vdp2._sp_cram_buf[0] == vdp._sp_cram_buf[0]).all(), \
+            "sprite CRAM buffer must survive round-trip"
 
     def test_roundtrip_frame_ready(self):
         vdp = VDP(); vdp.reset()
