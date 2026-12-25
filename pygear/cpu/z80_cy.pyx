@@ -1389,6 +1389,9 @@ cdef class CZ80:
     def request_interrupt(self):
         self._int_pending = True
 
+    def clear_interrupt(self):
+        self._int_pending = False
+
     def request_nmi(self):
         self._nmi_pending = True
 

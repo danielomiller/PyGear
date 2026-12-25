@@ -258,6 +258,8 @@ class VDP:
         s = self.status
         self.status = 0      # cleared on read
         self._latch = False  # reset address latch
+        if self._cpu:
+            self._cpu.clear_interrupt()
         return s
 
     def _control_write(self, value: int) -> None:
@@ -586,11 +588,9 @@ class VDP:
                 if (self.regs[0] & 0x10) and self._cpu:
                     self._cpu.request_interrupt()
         else:
-            # Reload the line-IRQ counter at VBlank entry (line 192) so that
-            # any R10 write in the VBlank handler takes effect immediately for
-            # the upcoming active frame, matching hardware behaviour.
-            if line == ACTIVE_LINES:
-                self._line_irq = self.regs[10]
+            # Reloaded on every VBlank line, so an R10 write at any point in
+            # VBlank applies from the top of the next frame.
+            self._line_irq = self.regs[10]
 
         self._line = (line + 1) % TOTAL_LINES
 

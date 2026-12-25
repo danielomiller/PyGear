@@ -577,24 +577,36 @@ class TestIOPortsPSG:
         assert vdp.writes == []
 
     def test_stereo_left_only_silences_right(self):
-        # Stereo = 0x0F: all channels left-only; right side should be silent
-        psg = PSG()
-        _set_tone(psg, 0, 0x100)
-        _set_volume(psg, 0, 0)
-        psg.set_stereo(0x0F)
-        for l, r in psg.render(512, 44100):
-            assert r == 0.0
-            assert abs(abs(l) - 0.25) < 1e-9
-
-    def test_stereo_right_only_silences_left(self):
-        # Stereo = 0xF0: all channels right-only; left side should be silent
+        # Stereo = 0xF0: all channels left-only; right side should be silent
         psg = PSG()
         _set_tone(psg, 0, 0x100)
         _set_volume(psg, 0, 0)
         psg.set_stereo(0xF0)
         for l, r in psg.render(512, 44100):
+            assert r == 0.0
+            assert abs(abs(l) - 0.25) < 1e-9
+
+    def test_stereo_right_only_silences_left(self):
+        # Stereo = 0x0F: all channels right-only; left side should be silent
+        psg = PSG()
+        _set_tone(psg, 0, 0x100)
+        _set_volume(psg, 0, 0)
+        psg.set_stereo(0x0F)
+        for l, r in psg.render(512, 44100):
             assert l == 0.0
             assert abs(abs(r) - 0.25) < 1e-9
+
+    @pytest.mark.parametrize("bit", range(8))
+    def test_stereo_bit_routes_one_channel_to_one_side(self, bit):
+        channel = bit & 3
+        psg = PSG()
+        if channel < 3:
+            _set_tone(psg, channel, 0x100)
+        _set_volume(psg, channel, 0)
+        psg.set_stereo(1 << bit)
+        samples = psg.render(64, 44100)
+        assert any(l for l, _ in samples) == (bit >= 4)
+        assert any(r for _, r in samples) == (bit < 4)
 
     def test_stereo_all_off_yields_silence(self):
         psg = PSG()

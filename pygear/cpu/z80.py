@@ -168,6 +168,10 @@ class Z80:
     def request_interrupt(self):
         self._int_pending = True
 
+    def clear_interrupt(self):
+        """De-assert the interrupt line (the VDP does this on a status read)."""
+        self._int_pending = False
+
     def request_nmi(self):
         self._nmi_pending = True
 

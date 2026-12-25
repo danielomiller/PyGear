@@ -1246,6 +1246,10 @@ class MockCPU:
     """Minimal CPU stub that counts interrupt requests."""
     def __init__(self):
         self.interrupt_count = 0
+        self.cleared = 0
+
+    def clear_interrupt(self):
+        self.cleared += 1
 
     def request_interrupt(self):
         self.interrupt_count += 1
@@ -1439,6 +1443,25 @@ class TestVDPTiming:
         vdp._line_irq = 0
         step_lines(vdp, TOTAL_LINES)   # full frame — reload happens on line 261
         assert vdp._line_irq == 7
+
+    def test_r10_write_late_in_vblank_applies_to_next_frame(self):
+        cpu = MockCPU()
+        vdp = make_timing_vdp(cpu)
+        vdp.regs[0]  = 0x10
+        vdp.regs[10] = 0xFF
+        step_lines(vdp, TOTAL_LINES - 5)
+        vdp.regs[10] = 3
+        cpu.interrupt_count = 0
+        step_lines(vdp, 5 + 3)
+        assert cpu.interrupt_count == 0
+        step_lines(vdp, 1)
+        assert cpu.interrupt_count == 1
+
+    def test_status_read_clears_pending_interrupt(self):
+        cpu = MockCPU()
+        vdp = make_timing_vdp(cpu)
+        vdp.port_read(0xBF)
+        assert cpu.cleared == 1
 
     def test_line_irq_without_cpu_does_not_raise(self):
         vdp = make_timing_vdp(cpu=None)

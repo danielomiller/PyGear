@@ -48,10 +48,10 @@ render() returns a list of (left, right) float pairs in [-1.0, +1.0].
 Each channel contributes ±amp where amp = ATTENUATION[volume]; the
 four-channel sum per side is divided by 4.0.  The stereo register
 (Game Gear port 0x06) controls which channels reach each side:
-  Bit 7: Tone 3 right  Bit 3: Tone 3 left
-  Bit 6: Tone 2 right  Bit 2: Tone 2 left
-  Bit 5: Tone 1 right  Bit 1: Tone 1 left
-  Bit 4: Noise right   Bit 0: Noise left
+  Bit 7: Noise left    Bit 3: Noise right
+  Bit 6: Tone 3 left   Bit 2: Tone 3 right
+  Bit 5: Tone 2 left   Bit 1: Tone 2 right
+  Bit 4: Tone 1 left   Bit 0: Tone 1 right
 Default 0xFF enables all channels on both sides (full stereo).
 
 Noise synthesis
@@ -156,10 +156,10 @@ class PSG:
         """Write the Game Gear stereo control register (port 0x06).
 
         Bit layout:
-          Bit 7: Tone 3 right  Bit 3: Tone 3 left
-          Bit 6: Tone 2 right  Bit 2: Tone 2 left
-          Bit 5: Tone 1 right  Bit 1: Tone 1 left
-          Bit 4: Noise right   Bit 0: Noise left
+          Bit 7: Noise left    Bit 3: Noise right
+          Bit 6: Tone 3 left   Bit 2: Tone 3 right
+          Bit 5: Tone 2 left   Bit 1: Tone 2 right
+          Bit 4: Tone 1 left   Bit 0: Tone 1 right
         """
         self._stereo = value & 0xFF
 
@@ -211,12 +211,8 @@ class PSG:
         All four channels (three tone + one noise) are mixed per side and
         divided by 4.0.  The stereo register controls channel routing.
 
-        Stereo bit layout (self._stereo):
-          Bits 7-4: right enable for channels Tone3, Tone2, Tone1, Noise
-          Bits 3-0: left  enable for channels Tone3, Tone2, Tone1, Noise
-        Channel order matches the bit layout: ch0=Tone1, ch1=Tone2, ch2=Tone3,
-        ch3=Noise.  Left bit indices: Noise=0, Tone1=1, Tone2=2, Tone3=3.
-        Right bit indices: Noise=4, Tone1=5, Tone2=6, Tone3=7.
+        Stereo bits: channel n is enabled on the left by bit n+4 and on the
+        right by bit n (0-2 = tones, 3 = noise).
 
         NF=3 noise coupling
         -------------------
@@ -230,14 +226,10 @@ class PSG:
         nf          = self._noise_ctrl & 0x03
         stereo      = self._stereo
 
-        # GG stereo register $06 bit layout:
-        #   bit7=Tone0R  bit6=Tone1R  bit5=Tone2R  bit4=NoiseR
-        #   bit3=Tone0L  bit2=Tone1L  bit1=Tone2L  bit0=NoiseL
-        # ch0=Tone0, ch1=Tone1, ch2=Tone2
-        left_en  = [bool(stereo & (1 << (3 - ch))) for ch in range(3)]
-        right_en = [bool(stereo & (1 << (7 - ch))) for ch in range(3)]
-        noise_left_en  = bool(stereo & 0x01)
-        noise_right_en = bool(stereo & 0x10)
+        left_en  = [bool(stereo & (0x10 << ch)) for ch in range(3)]
+        right_en = [bool(stereo & (0x01 << ch)) for ch in range(3)]
+        noise_left_en  = bool(stereo & 0x80)
+        noise_right_en = bool(stereo & 0x08)
 
         # Cache attribute references — avoids repeated dict lookup in hot loop
         tc   = self._tone_counter
