@@ -116,16 +116,21 @@ class VDP:
         self.frame       = None   # assembled (144, 160, 3) uint8 RGB array
         self.frame_ready = False  # True after each VBlank; caller clears it
 
-        # Per-frame rendering buffers (pre-allocated, zeroed/filled each frame).
-        # Background is rendered in one (192, 256) numpy batch at VBlank.
-        # Sprite results are stored per-scanline during active display.
+        # Active lines are composited in batches.  Sprites and registers are
+        # captured per scanline; lines [_pending_start, _pending_end) are drawn
+        # at VBlank, or earlier if VRAM is about to change under them.
         self._sp_cram_buf   = np.zeros((ACTIVE_LINES, 256), dtype=np.uint8)
         self._sp_has_buf    = np.zeros((ACTIVE_LINES, 256), dtype=np.bool_)
-        self._disp_enabled  = np.zeros(ACTIVE_LINES, dtype=np.bool_)
+        self._line_regs     = np.zeros((ACTIVE_LINES, NUM_REGS), dtype=np.uint8)
+        self._composed      = np.zeros((ACTIVE_LINES, 256), dtype=np.uint8)
+        self._line_valid    = np.zeros(ACTIVE_LINES, dtype=np.bool_)
+        self._pending_start = 0
+        self._pending_end   = 0
 
         # Zero-copy read-only view of VRAM as a numpy array; reflects all
         # bytearray writes because they share the same memory buffer.
         self._vram_np = np.frombuffer(self.vram, dtype=np.uint8)
+        self._regs_np = np.frombuffer(self.regs, dtype=np.uint8)
 
         # SAT parse cache — invalidated on VRAM write or R1/R5 register write.
         # Avoids re-parsing the SAT 192 times per frame when it hasn't changed.
@@ -136,19 +141,10 @@ class VDP:
     # ------------------------------------------------------------------
     @property
     def _line_buffer(self) -> list:
-        """Compatibility shim for tests: return composed scanlines as list[uint8[256]].
-
-        Computes a full (192, 256) batch render on demand.  Performance is not
-        a concern here — this property is only exercised by the test suite, never
-        during normal emulation (the game loop uses frame / frame_ready instead).
-        """
-        bg_cram, bg_pri = self._render_background_batch()
-        use_sprite = self._sp_has_buf & (~bg_pri | ((bg_cram & 0x0F) == 0))
-        composed   = np.where(use_sprite, self._sp_cram_buf, bg_cram).astype(np.uint8)
-        if self.regs[0] & 0x20:
-            composed[:, :8] = 16 + (self.regs[7] & 0x0F)
-        composed[~self._disp_enabled] = 16 + (self.regs[7] & 0x0F)
-        return [composed[i] for i in range(ACTIVE_LINES)]
+        """Composited scanlines (uint8[256] CRAM indices), None if not yet drawn."""
+        self._flush_lines()
+        return [self._composed[i] if self._line_valid[i] else None
+                for i in range(ACTIVE_LINES)]
 
     # ------------------------------------------------------------------
     def attach_cpu(self, cpu) -> None:
@@ -169,9 +165,9 @@ class VDP:
         self._line        = 0
         self._cycle       = 0
         self._line_irq    = 0
-        self._sp_cram_buf[:] = 0
-        self._sp_has_buf[:]  = False
-        self._disp_enabled[:] = False
+        self._line_valid[:] = False
+        self._pending_start = 0
+        self._pending_end   = 0
         self._sat_cache   = None
         self.frame        = None
         self.frame_ready  = False
@@ -190,9 +186,8 @@ class VDP:
             '_line':         self._line,
             '_cycle':        self._cycle,
             '_line_irq':     self._line_irq,
-            '_sp_cram_buf':  self._sp_cram_buf.tobytes(),
-            '_sp_has_buf':   self._sp_has_buf.tobytes(),
-            '_disp_enabled': self._disp_enabled.tobytes(),
+            '_line_buffer':  [b.tobytes() if b is not None else None
+                              for b in self._line_buffer],
             'frame_ready':   self.frame_ready,
         }
 
@@ -209,15 +204,16 @@ class VDP:
         self._line     = s['_line']
         self._cycle    = s['_cycle']
         self._line_irq = s['_line_irq']
-        # Rebuild the shared VRAM numpy view after VRAM has been restored
-        self._vram_np  = np.frombuffer(self.vram, dtype=np.uint8)
-        self._sp_cram_buf[:]   = np.frombuffer(s['_sp_cram_buf'],   dtype=np.uint8 ).reshape(self._sp_cram_buf.shape)
-        self._sp_has_buf[:]    = np.frombuffer(s['_sp_has_buf'],    dtype=np.bool_ ).reshape(self._sp_has_buf.shape)
-        self._disp_enabled[:]  = np.frombuffer(s['_disp_enabled'],  dtype=np.bool_ ).reshape(self._disp_enabled.shape)
+        self._pending_start = self._pending_end = 0
+        # States saved without _line_buffer just redraw from the next frame
+        lines = s.get('_line_buffer') or [None] * ACTIVE_LINES
+        for i, b in enumerate(lines):
+            self._line_valid[i] = b is not None
+            self._composed[i]   = 0 if b is None else np.frombuffer(b, dtype=np.uint8)
         self.frame_ready = s['frame_ready']
         self._sat_cache  = None   # re-derive from restored VRAM/regs on next scanline
-        # Rebuild the last frame from the restored sprite buffers
-        if np.any(self._disp_enabled):
+        # Rebuild the last frame from the restored scanlines
+        if self._line_valid.any():
             self._assemble_frame()
 
     # ------------------------------------------------------------------
@@ -301,8 +297,13 @@ class VDP:
         if self._code == 0b11:       # CRAM write
             self.cram[self._addr & 0x3F] = value
         else:                        # VRAM write (codes 00, 01)
-            self.vram[self._addr & 0x3FFF] = value
-            self._sat_cache = None   # invalidate SAT cache on any VRAM write
+            addr = self._addr & 0x3FFF
+            if self.vram[addr] != value:
+                # Lines already scanned out must be drawn with the old contents
+                if self._pending_start < self._pending_end:
+                    self._flush_lines()
+                self.vram[addr] = value
+                self._sat_cache = None
         self._addr = (self._addr + 1) & 0x3FFF
 
     # ------------------------------------------------------------------
@@ -421,65 +422,47 @@ class VDP:
         return ScanlineView(cram_idx, priority)
 
     # ------------------------------------------------------------------
-    # Batch background renderer — called once per VBlank
+    # Batch background renderer
     # ------------------------------------------------------------------
-    def _render_background_batch(self) -> tuple:
-        """Render all ACTIVE_LINES background scanlines in one numpy pass.
+    def _render_background_batch(self, start: int, end: int) -> tuple:
+        """Render background scanlines [start, end) in one numpy pass.
 
-        Returns (cram_idx, priority), each shaped (ACTIVE_LINES, 256):
+        Returns (cram_idx, priority), each shaped (end - start, 256):
           cram_idx : uint8  — CRAM index 0–31 per pixel per line
           priority : bool_  — True when the name-table entry has bit 12 set
 
-        Uses register state at VBlank time.  Mid-active-display writes to R8,
-        R9, or R2 affect all 192 lines uniformly — an accepted accuracy
-        tradeoff for the 10–20× reduction in numpy allocation count.
+        Each line uses the registers captured for it in _line_regs, so
+        mid-frame scroll splits render as they would on hardware.
         """
-        r0        = self.regs[0]
-        h_scroll  = int(self.regs[8])
-        v_scroll  = int(self.regs[9])
-        name_base = (self.regs[2] & 0x0E) << 10
-        hscroll_lock = bool(r0 & 0x40)
-        vscroll_lock = bool(r0 & 0x80)
+        regs      = self._line_regs[start:end].astype(np.int32)  # (n, NUM_REGS)
+        r0        = regs[:, 0]
+        name_base = ((regs[:, 2] & 0x0E) << 10)[:, np.newaxis]   # (n, 1)
 
         vram_np  = self._vram_np                              # (16384,) uint8
-        lines    = np.arange(ACTIVE_LINES, dtype=np.int32)   # (192,)
+        lines    = np.arange(start, end, dtype=np.int32)      # (n,)
         screen_x = _SCREEN_X                                  # (256,)
 
-        # Vertical tile row and pixel row for each scanline
-        bg_y      = (lines + v_scroll) % 224
-        tile_row  = (bg_y >> 3).astype(np.int32)             # (192,)
-        pixel_row = (bg_y & 7).astype(np.int32)              # (192,)
+        bg_y = ((lines + regs[:, 9]) % 224)[:, np.newaxis]    # (n, 1)
 
-        # V-scroll lock: right 8 columns (screen_x >= 248) ignore R9
-        if vscroll_lock:
-            ly_lock    = lines % 224
-            tile_row_l = (ly_lock >> 3).astype(np.int32)
-            prow_l     = (ly_lock & 7).astype(np.int32)
-            vl_mask    = (screen_x >= 248)                   # (256,) bool
-            tr = np.where(vl_mask,
-                          tile_row_l[:, np.newaxis],
-                          tile_row[:, np.newaxis]).astype(np.int32)   # (192, 256)
-            pr = np.where(vl_mask,
-                          prow_l[:, np.newaxis],
-                          pixel_row[:, np.newaxis]).astype(np.int32)  # (192, 256)
-        else:
-            tr = tile_row[:, np.newaxis]                     # (192, 1)
-            pr = pixel_row[:, np.newaxis]                    # (192, 1)
+        # V-scroll lock (R0 bit 7): right 8 columns ignore R9
+        vscroll_lock = (r0 & 0x80) != 0
+        if vscroll_lock.any():
+            locked = vscroll_lock[:, np.newaxis] & (screen_x >= 248)
+            bg_y   = np.where(locked, lines[:, np.newaxis], bg_y)  # (n, 256)
+        tr = bg_y >> 3
+        pr = bg_y & 7
 
-        # Horizontal scroll: hscroll_lock disables R8 for lines 0–15
-        if hscroll_lock:
-            eff_h = np.where(lines < 16, 0, h_scroll).astype(np.int32)  # (192,)
-            bg_x  = ((screen_x[np.newaxis] + eff_h[:, np.newaxis]) & 0xFF).astype(np.int32)
-        else:
-            bg_x  = ((screen_x + h_scroll) & 0xFF).astype(np.int32)     # (256,)
-        tile_col  = bg_x >> 3                                # (192, 256) or (256,)
-        pixel_col = bg_x & 7                                 # (192, 256) or (256,)
+        # H-scroll lock (R0 bit 6): lines 0–15 ignore R8
+        eff_h     = np.where(((r0 & 0x40) != 0) & (lines < 16), 0, regs[:, 8])
+        bg_x      = (screen_x + eff_h[:, np.newaxis]) & 0xFF  # (n, 256)
+        tile_col  = bg_x >> 3
+        pixel_col = bg_x & 7
 
-        # Name-table lookup — nt_off broadcasts to (192, 256)
+        # Name-table lookup — nt_off broadcasts to (n, 256)
         nt_off = (name_base + (tr * 32 + tile_col) * 2).astype(np.int32)
         lo     = vram_np[ nt_off      & 0x3FFF].astype(np.uint16)
         hi     = vram_np[(nt_off + 1) & 0x3FFF].astype(np.uint16)
-        entry  = lo | (hi << 8)                              # (192, 256) uint16
+        entry  = lo | (hi << 8)                              # (n, 256) uint16
 
         tile_num = (entry & 0x1FF).astype(np.int32)
         hflip    = ((entry >> 9)  & 1).astype(np.bool_)
@@ -488,12 +471,12 @@ class VDP:
         priority = ((entry >> 12) & 1).astype(np.bool_)
 
         # Apply tile flips to row/column within tile
-        row   = np.where(vflip, 7 - pr,        pr       ).astype(np.int32)  # (192, 256)
-        col   = np.where(hflip, 7 - pixel_col, pixel_col).astype(np.int32)  # (192, 256)
-        shift = (7 - col).astype(np.int32)                  # (192, 256)
+        row   = np.where(vflip, 7 - pr,        pr       ).astype(np.int32)  # (n, 256)
+        col   = np.where(hflip, 7 - pixel_col, pixel_col).astype(np.int32)  # (n, 256)
+        shift = (7 - col).astype(np.int32)                  # (n, 256)
 
         # Bitplane base addresses and reads
-        base = (tile_num * 32 + row * 4).astype(np.int32)   # (192, 256)
+        base = (tile_num * 32 + row * 4).astype(np.int32)   # (n, 256)
         p0   = vram_np[ base      & 0x3FFF].astype(np.uint8)
         p1   = vram_np[(base + 1) & 0x3FFF].astype(np.uint8)
         p2   = vram_np[(base + 2) & 0x3FFF].astype(np.uint8)
@@ -575,11 +558,16 @@ class VDP:
 
         if line < ACTIVE_LINES:
             disp = bool(self.regs[1] & 0x40)
-            self._disp_enabled[line] = disp
+            if line != self._pending_end:
+                self._flush_lines()
+                self._pending_start = line
+            self._line_regs[line] = self._regs_np
+            self._line_valid[line] = True
+            self._pending_end = line + 1
             if disp:
-                # Sprite layer only — background is batched at VBlank.
+                # Sprite layer only — background is drawn by _flush_lines.
                 # SAT is re-parsed only when VRAM or sprite registers change;
-                # the dirty flag is cleared in _data_write / _control_write.
+                # the cache is dropped in _data_write / _control_write.
                 if self._sat_cache is None:
                     self._sat_cache = parse_sat(self.vram, self.regs)
                 _, _, ov, collision = render_sprite_line(
@@ -590,9 +578,6 @@ class VDP:
                     vram_np=self._vram_np)
                 if ov:        self.status |= 0x40   # sprite overflow
                 if collision: self.status |= 0x20   # sprite collision
-            else:
-                self._sp_cram_buf[line] = 0
-                self._sp_has_buf[line]  = False
             # Line interrupt counter (R0 bit 4 enables, R10 is reload value).
             # Decrement first, fire when it goes negative, then reload.
             self._line_irq -= 1
@@ -616,12 +601,36 @@ class VDP:
                 self._cpu.request_interrupt()
             self._assemble_frame()
 
-    def _assemble_frame(self) -> None:
-        """Compose the full 192×256 frame and crop to the 144×160 GG display.
+    def _flush_lines(self) -> None:
+        """Composite the pending scanlines into _composed."""
+        start, end = self._pending_start, self._pending_end
+        if start >= end:
+            return
+        self._pending_start = end
 
-        Background is rendered in one (192, 256) numpy batch; sprite data
-        collected scanline-by-scanline in _end_of_line is composited here.
-        """
+        bg_cram, bg_pri = self._render_background_batch(start, end)
+        regs     = self._line_regs[start:end]
+        backdrop = 16 + (regs[:, 7] & 0x0F)
+
+        # Sprite wins when present and BG is not opaque-priority
+        use_sprite = (
+            self._sp_has_buf[start:end]
+            & (~bg_pri | ((bg_cram & 0x0F) == 0))
+        )
+        composed = np.where(use_sprite, self._sp_cram_buf[start:end], bg_cram)
+
+        # R0 bit 5 blanks the left 8 pixels; R1 bit 6 clear blanks the line
+        blank_left = (regs[:, 0] & 0x20) != 0
+        composed[blank_left, :8] = backdrop[blank_left, np.newaxis]
+        disabled = (regs[:, 1] & 0x40) == 0
+        composed[disabled] = backdrop[disabled, np.newaxis]
+
+        self._composed[start:end] = composed
+
+    def _assemble_frame(self) -> None:
+        """Crop the composited 192×256 lines to the 144×160 GG display."""
+        self._flush_lines()
+
         # CRAM → RGB lookup table (32 entries × 3 channels)
         cram_np    = np.frombuffer(self.cram, dtype=np.uint8)
         lo         = cram_np[0::2].astype(np.uint16)
@@ -633,25 +642,7 @@ class VDP:
             ((word >> 8) & 0xF) * 17,
         ], axis=1).astype(np.uint8)                              # (32, 3)
 
-        # Batch background render: one pass for all 192 active lines
-        bg_cram, bg_pri = self._render_background_batch()       # (192, 256) each
-
-        # Composite: sprite wins when present and BG is not opaque-priority
-        use_sprite = (
-            self._sp_has_buf                                     # (192, 256)
-            & (~bg_pri | ((bg_cram & 0x0F) == 0))
-        )
-        composed = np.where(use_sprite, self._sp_cram_buf, bg_cram).astype(np.uint8)
-
-        # Left-column blank: R0 bit 5 fills leftmost 8 pixels with backdrop
-        if self.regs[0] & 0x20:
-            composed[:, :8] = 16 + (self.regs[7] & 0x0F)
-
-        # Display-disabled lines → fill with backdrop color
-        backdrop = 16 + (self.regs[7] & 0x0F)
-        composed[~self._disp_enabled] = backdrop
-
         # Crop to 160×144 and map CRAM indices to RGB
-        cropped          = composed[CROP_Y:CROP_Y + SCREEN_H, CROP_X:CROP_X + SCREEN_W]
+        cropped          = self._composed[CROP_Y:CROP_Y + SCREEN_H, CROP_X:CROP_X + SCREEN_W]
         self.frame       = cram_table[cropped]                   # (144, 160, 3)
         self.frame_ready = True

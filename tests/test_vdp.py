@@ -17,6 +17,7 @@ TestIntegration — end-to-end pipeline: VRAM write → step → framebuffer pix
 
 import sys
 import os
+import random
 import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
@@ -1311,10 +1312,8 @@ class TestVDPTiming:
     # -----------------------------------------------------------------------
 
     def test_line_buffer_none_before_any_step(self):
-        # With the batched renderer, the "unrendered" sentinel is _disp_enabled
-        # being False (no scanline has been stepped), not None in _line_buffer.
         vdp = make_timing_vdp()
-        assert not vdp._disp_enabled[0]
+        assert vdp._line_buffer[0] is None
 
     def test_line_buffer_filled_after_line_0(self):
         vdp = make_timing_vdp()
@@ -1599,12 +1598,10 @@ class TestVDPTiming:
         assert not vdp.frame_ready
 
     def test_reset_mid_frame_clears_line_buffer(self):
-        import numpy as np
         vdp = make_timing_vdp()
         step_lines(vdp, 10)
         vdp.reset()
-        # Batched renderer: reset clears _disp_enabled; no line is "rendered"
-        assert not np.any(vdp._disp_enabled)
+        assert all(vdp._line_buffer[i] is None for i in range(ACTIVE_LINES))
 
     def test_reset_clears_vblank_status_flag(self):
         vdp = make_timing_vdp()
@@ -1791,3 +1788,62 @@ class TestIntegration:
         write_name_entry(vdp, CROP_Y // 8, CROP_X // 8, tile_num=0, palette=0)
         step_lines(vdp, ACTIVE_LINES)
         assert tuple(vdp.frame[0][0]) == (0, 0, 255)   # CRAM 3 = blue
+
+
+class TestMidFrameChanges:
+    """Batched rendering must match drawing each line as it is scanned out."""
+
+    @staticmethod
+    def _vdp(seed=1):
+        rnd = random.Random(seed)
+        vdp = VDP()
+        vdp.vram[:] = bytes(rnd.randrange(256) for _ in range(len(vdp.vram)))
+        vdp.regs[1] = 0x40
+        vdp.regs[2] = 0x0E
+        vdp.regs[5] = 0x7E
+        vdp.vram[0x3F00] = 0xD0  # no sprites
+        return vdp
+
+    @staticmethod
+    def _write_reg(vdp, reg, value):
+        vdp.port_write(0xBF, value)
+        vdp.port_write(0xBF, 0x80 | reg)
+
+    @staticmethod
+    def _write_vram(vdp, addr, value):
+        vdp.port_write(0xBF, addr & 0xFF)
+        vdp.port_write(0xBF, 0x40 | (addr >> 8))
+        vdp.port_write(0xBE, value)
+
+    @pytest.mark.parametrize("reg,value", [
+        (0, 0xE0), (1, 0x00), (2, 0x0C), (7, 0x05), (8, 37), (9, 51)])
+    def test_register_split_only_affects_later_lines(self, reg, value):
+        before, after, split = self._vdp(), self._vdp(), self._vdp()
+        self._write_reg(after, reg, value)
+        step_lines(before, ACTIVE_LINES)
+        step_lines(after, ACTIVE_LINES)
+        step_lines(split, 60)
+        self._write_reg(split, reg, value)
+        step_lines(split, ACTIVE_LINES - 60)
+        for i in range(ACTIVE_LINES):
+            expected = before if i < 60 else after
+            assert (split._composed[i] == expected._composed[i]).all(), i
+
+    def test_vram_write_only_affects_later_lines(self):
+        before, split = self._vdp(), self._vdp()
+        step_lines(before, ACTIVE_LINES)
+        step_lines(split, 60)
+        for addr in range(0x2000):
+            self._write_vram(split, addr, split.vram[addr] ^ 0xFF)
+        step_lines(split, ACTIVE_LINES - 60)
+        assert (split._composed[:60] == before._composed[:60]).all()
+        assert not (split._composed[60:] == before._composed[60:]).all()
+
+    def test_save_state_mid_split_keeps_earlier_lines(self):
+        vdp, restored = self._vdp(), VDP()
+        step_lines(vdp, 60)
+        self._write_reg(vdp, 8, 37)
+        restored.set_state(vdp.get_state())
+        step_lines(vdp, ACTIVE_LINES - 60)
+        step_lines(restored, ACTIVE_LINES - 60)
+        assert (restored.frame == vdp.frame).all()
