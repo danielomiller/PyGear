@@ -115,7 +115,10 @@ def sprites_on_line(vram: bytearray, regs: bytearray, line: int,
 
 
 def render_sprite_line(vram: bytearray, regs: bytearray, line: int,
-                       sat: list | None = None) -> tuple:
+                       sat: list | None = None,
+                       out_cram: np.ndarray | None = None,
+                       out_has: np.ndarray | None = None,
+                       vram_np: np.ndarray | None = None) -> tuple:
     """Render all sprites visible on *line*.
 
     Returns (sp_cram, sp_has, overflow, collision).
@@ -123,16 +126,23 @@ def render_sprite_line(vram: bytearray, regs: bytearray, line: int,
     sp_cram
       numpy uint8 array of length 256.  Each element is the CRAM index
       (16–31, palette 1) for that screen X position, or 0 if no sprite.
+      If *out_cram* is provided the result is written into it in-place and
+      the same array is returned (avoids a 256-byte allocation per scanline).
 
     sp_has
       numpy bool_ array of length 256.  True where a non-transparent
-      sprite pixel exists.
+      sprite pixel exists.  Same in-place semantics as *out_cram*.
 
     overflow
       True when more than 8 sprites were visible on this line.
 
     collision
       True when two non-transparent sprite pixels share the same screen X.
+
+    vram_np
+      Optional numpy uint8 view of vram (from np.frombuffer).  Used for
+      zero-copy tile-row reads; falls back to byte-by-byte reads if absent
+      or if the address would wrap the 16 KB VRAM boundary.
 
     Tile row selection (tall + zoom)
       actual_row = dy >> 1  if zoom else dy          (range 0–7 or 0–15)
@@ -149,8 +159,18 @@ def render_sprite_line(vram: bytearray, regs: bytearray, line: int,
 
     visible, overflow = sprites_on_line(vram, regs, line, sat=sat)
 
-    sp_cram   = np.zeros(256, dtype=np.uint8)
-    sp_has    = np.zeros(256, dtype=np.bool_)
+    if out_cram is not None:
+        sp_cram = out_cram
+        sp_cram[:] = 0
+    else:
+        sp_cram = np.zeros(256, dtype=np.uint8)
+
+    if out_has is not None:
+        sp_has = out_has
+        sp_has[:] = False
+    else:
+        sp_has = np.zeros(256, dtype=np.bool_)
+
     collision = False
 
     for x, tile_num, dy in visible:
@@ -162,15 +182,18 @@ def render_sprite_line(vram: bytearray, regs: bytearray, line: int,
         else:
             tile_row = actual_row
 
-        # Read the four bitplane bytes for this tile row
+        # Read the four bitplane bytes for this tile row.
+        # Use the zero-copy vram_np view when the 4 bytes don't wrap 16 KB.
         addr = (tile_base + tile_num * 32 + tile_row * 4) & 0x3FFF
-        b0 = vram[addr]
-        b1 = vram[(addr + 1) & 0x3FFF]
-        b2 = vram[(addr + 2) & 0x3FFF]
-        b3 = vram[(addr + 3) & 0x3FFF]
+        if vram_np is not None and addr + 4 <= 0x4000:
+            raw = vram_np[addr:addr + 4]   # (4,) view — no allocation
+        else:
+            raw = np.array([vram[addr],
+                            vram[(addr + 1) & 0x3FFF],
+                            vram[(addr + 2) & 0x3FFF],
+                            vram[(addr + 3) & 0x3FFF]], dtype=np.uint8)
 
         # Extract all 8 pixel colour indices at once using numpy
-        raw = np.array([b0, b1, b2, b3], dtype=np.uint8)   # (4,)
         color_idx = (
             ((raw[0] >> _SHIFTS) & 1)
             | (((raw[1] >> _SHIFTS) & 1) << 1)

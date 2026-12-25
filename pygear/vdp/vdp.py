@@ -127,6 +127,10 @@ class VDP:
         # bytearray writes because they share the same memory buffer.
         self._vram_np = np.frombuffer(self.vram, dtype=np.uint8)
 
+        # SAT parse cache — invalidated on VRAM write or R1/R5 register write.
+        # Avoids re-parsing the SAT 192 times per frame when it hasn't changed.
+        self._sat_cache = None
+
         self._cpu = None        # set by attach_cpu()
 
     # ------------------------------------------------------------------
@@ -168,6 +172,7 @@ class VDP:
         self._sp_cram_buf[:] = 0
         self._sp_has_buf[:]  = False
         self._disp_enabled[:] = False
+        self._sat_cache   = None
         self.frame        = None
         self.frame_ready  = False
 
@@ -210,6 +215,7 @@ class VDP:
         self._sp_has_buf[:]    = np.frombuffer(s['_sp_has_buf'],    dtype=np.bool_ ).reshape(self._sp_has_buf.shape)
         self._disp_enabled[:]  = np.frombuffer(s['_disp_enabled'],  dtype=np.bool_ ).reshape(self._disp_enabled.shape)
         self.frame_ready = s['frame_ready']
+        self._sat_cache  = None   # re-derive from restored VRAM/regs on next scanline
         # Rebuild the last frame from the restored sprite buffers
         if np.any(self._disp_enabled):
             self._assemble_frame()
@@ -272,6 +278,8 @@ class VDP:
         if self._code == 0b10:              # Register write
             reg = value & 0x0F
             if reg < NUM_REGS:
+                if reg in (1, 5, 6):        # sprite height/zoom, SAT base, sprite tile base
+                    self._sat_cache = None
                 self.regs[reg] = self._latch_lo
 
         elif self._code == 0b00:            # VRAM read — prefetch first byte
@@ -294,6 +302,7 @@ class VDP:
             self.cram[self._addr & 0x3F] = value
         else:                        # VRAM write (codes 00, 01)
             self.vram[self._addr & 0x3FFF] = value
+            self._sat_cache = None   # invalidate SAT cache on any VRAM write
         self._addr = (self._addr + 1) & 0x3FFF
 
     # ------------------------------------------------------------------
@@ -569,12 +578,16 @@ class VDP:
             self._disp_enabled[line] = disp
             if disp:
                 # Sprite layer only — background is batched at VBlank.
-                # Re-read SAT every scanline so mid-frame Y writes are visible.
-                sat = parse_sat(self.vram, self.regs)
-                sp_cram, sp_has, ov, collision = render_sprite_line(
-                    self.vram, self.regs, line, sat=sat)
-                self._sp_cram_buf[line] = sp_cram
-                self._sp_has_buf[line]  = sp_has
+                # SAT is re-parsed only when VRAM or sprite registers change;
+                # the dirty flag is cleared in _data_write / _control_write.
+                if self._sat_cache is None:
+                    self._sat_cache = parse_sat(self.vram, self.regs)
+                _, _, ov, collision = render_sprite_line(
+                    self.vram, self.regs, line,
+                    sat=self._sat_cache,
+                    out_cram=self._sp_cram_buf[line],
+                    out_has=self._sp_has_buf[line],
+                    vram_np=self._vram_np)
                 if ov:        self.status |= 0x40   # sprite overflow
                 if collision: self.status |= 0x20   # sprite collision
             else:
