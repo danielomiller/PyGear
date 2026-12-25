@@ -16,9 +16,8 @@ class OptionalBuildExt(build_ext):
             self.warn(f"compiled Z80 core not built: {exc}")
 
 
-setup(
-    cmdclass={"build_ext": OptionalBuildExt},
-    ext_modules=cythonize([
-        Extension("pygear.cpu.z80_cy", ["pygear/cpu/z80_cy.pyx"], optional=True),
-    ]),
-)
+extensions = cythonize([Extension("pygear.cpu.z80_cy", ["pygear/cpu/z80_cy.pyx"])])
+for ext in extensions:
+    ext.optional = True  # cythonize() drops this if set on the input
+
+setup(cmdclass={"build_ext": OptionalBuildExt}, ext_modules=extensions)
